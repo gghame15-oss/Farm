@@ -1,0 +1,374 @@
+--[[
+  Cheese + Trap PRO  (Delta)  -  ตรวจทีมอัตโนมัติ
+  ทีม Rats  : ขโมยเฉพาะชีสแพง กดรัว + ไม่ขโมยเมื่อมีกับดักอยู่ใกล้ (Avoid)
+  ทีม Traps : ตีกับดัก (RequestSnap ผ่านปุ่ม E ของเกม) ให้แม่นที่สุด:
+      - ทำนายตำแหน่งหนู/ตัวเองล่วงหน้าตามปิง (ความเร็ว x เวลาหน่วง)
+      - ข้ามหนูที่หลบในโพรง (RatHole.IsRatInside) / Ghost / Ragdolled / ตายแล้ว
+      - รอรังสีที่ใกล้ที่สุดค่อยตี ถ้ามีหนูหลายตัวในระยะตีทันที
+      - ตีเฉพาะตอนปุ่มพร้อม (ไม่ติดคูลดาวน์) ไม่เปลืองรอบ
+      - เรียนรู้รัศมีตีจริงจากผล (หนูที่ล้ม/ตายหลังตี) เพราะค่ารัศมีอยู่ฝั่งเซิร์ฟเวอร์ ไม่อยู่ในไฟล์ที่ดัมพ์
+  อ้างอิงโค้ดจริงของเกม (Trap / RobuxSteals / RatHole / Baits / StealTiers / MutationLook)
+  ไม่แตะระบบซื้อด้วย Robux  * ยังไม่ได้ทดสอบกับเกมจริง ดูแถบสถานะแล้วจูนด้วยปุ่ม
+]]
+
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local VIM = game:GetService("VirtualInputManager")
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+local function req(folder, name)
+	local ok, r = pcall(function()
+		return require(RS:WaitForChild(folder, 15):WaitForChild(name, 15))
+	end)
+	return ok and r or nil
+end
+local Baits        = req("Schematics", "Baits")
+local StealTiers   = req("Schematics", "StealTiers")
+local MutationLook = req("Modules", "MutationLook")
+local RatHole      = req("Modules", "RatHole")
+local UIMod        = req("Modules", "UI")
+
+local RANK_NAMES = { [0] = "Any", "Rare", "Epic", "Legendary", "Mythic", "Godly", "Celestial", "Secret" }
+local DANGER = { 0, 12, 18, 26 }
+local CFG = {
+	Enabled = true,
+	-- Rats
+	Steal = true, MinRank = 3, TopOnly = true, Avoid = true, DangerIdx = 3, Interval = 0.06,
+	-- Traps
+	Snap = true, Walk = false,
+	SnapRadius = 9,      -- ค่าเริ่มต้น แล้วเรียนรู้เอง
+	Safe = 0.9,          -- ตีเมื่อระยะที่ทำนายไว้ <= รัศมี x ค่านี้
+	ExtraLead = 0.05,    -- วินาที ชดเชยเพิ่มจากปิง
+	Cooldown = 3.5,      -- ใช้เมื่อหาปุ่ม TrapActivateButton ไม่เจอ
+	Learn = true, LearnShots = 8,
+}
+
+-- ---------- UI ----------
+local old = playerGui:FindFirstChild("CheeseTrapPro")
+if old then old:Destroy() end
+local sg = Instance.new("ScreenGui")
+sg.Name = "CheeseTrapPro"
+sg.ResetOnSpawn = false
+sg.DisplayOrder = 999
+if not pcall(function() sg.Parent = (gethui and gethui()) or game:GetService("CoreGui") end) or not sg.Parent then
+	sg.Parent = playerGui
+end
+local function mk(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in pairs(props) do o[k] = v end
+	o.Parent = parent
+	return o
+end
+local frame = mk("Frame", {
+	Size = UDim2.fromOffset(290, 262), Position = UDim2.fromOffset(10, 90),
+	BackgroundColor3 = Color3.fromRGB(26, 22, 18), BackgroundTransparency = 0.1,
+	Active = true, Draggable = true,
+}, sg)
+mk("UICorner", { CornerRadius = UDim.new(0, 8) }, frame)
+local status = mk("TextLabel", {
+	Size = UDim2.new(1, -10, 0, 96), Position = UDim2.fromOffset(5, 3),
+	BackgroundTransparency = 1, TextColor3 = Color3.new(1, 1, 1),
+	TextSize = 12, Font = Enum.Font.Code, TextWrapped = true,
+	TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+	Text = "Cheese+Trap PRO: loaded",
+}, frame)
+local ON, OFF = Color3.fromRGB(40, 150, 80), Color3.fromRGB(150, 55, 55)
+local function btn(x, y, w, color)
+	local b = mk("TextButton", {
+		Size = UDim2.new(w, -8, 0, 28), Position = UDim2.new(x, 5, 0, y),
+		BackgroundColor3 = color, TextColor3 = Color3.new(1, 1, 1),
+		TextSize = 12, Font = Enum.Font.GothamBold, Text = "",
+	}, frame)
+	mk("UICorner", { CornerRadius = UDim.new(0, 6) }, b)
+	return b
+end
+local function toggle(label, x, y, w, field)
+	local b = btn(x, y, w, ON)
+	local function r() b.Text = label .. (CFG[field] and ": ON" or ": OFF") b.BackgroundColor3 = CFG[field] and ON or OFF end
+	r()
+	b.Activated:Connect(function() CFG[field] = not CFG[field] r() end)
+end
+toggle("RUN", 0, 102, 1, "Enabled")
+toggle("Steal(Rat)", 0, 134, 0.5, "Steal")
+toggle("Snap(Trap)", 0.5, 134, 0.5, "Snap")
+toggle("Avoid trap", 0, 166, 0.5, "Avoid")
+toggle("Walk(Trap)", 0.5, 166, 0.5, "Walk")
+local rankBtn = btn(0, 198, 0.5, Color3.fromRGB(60, 80, 160))
+local dangerBtn = btn(0.5, 198, 0.5, Color3.fromRGB(130, 80, 60))
+local function labels()
+	rankBtn.Text = "Min: " .. RANK_NAMES[CFG.MinRank] .. (CFG.MinRank > 0 and "+" or "")
+	dangerBtn.Text = "Danger: " .. (DANGER[CFG.DangerIdx] == 0 and "off" or (DANGER[CFG.DangerIdx] .. "st"))
+end
+labels()
+rankBtn.Activated:Connect(function() CFG.MinRank = (CFG.MinRank + 1) % 8 labels() end)
+dangerBtn.Activated:Connect(function() CFG.DangerIdx = CFG.DangerIdx % #DANGER + 1 labels() end)
+local resetBtn = btn(0, 230, 1, Color3.fromRGB(90, 90, 110))
+resetBtn.Text = "Reset learned radius"
+
+-- ---------- helpers ----------
+local function teamName(pl) return pl.Team and pl.Team.Name end
+local function rootOf(pl) local c = pl.Character return c and c:FindFirstChild("HumanoidRootPart") end
+
+local function isDown(ch)
+	if not ch then return true end
+	if ch:GetAttribute("Ragdolled") or ch:GetAttribute("Ghost") or ch:GetAttribute("Flung") then return true end
+	local h = ch:FindFirstChildOfClass("Humanoid")
+	return not h or h.Health <= 0
+end
+
+local function inHole(pl, margin)
+	if not RatHole then return false end
+	local ok, r = pcall(RatHole.IsRatInside, pl, margin or 1.5)
+	return ok and r == true
+end
+
+local function trapNear(pos, r)
+	for _, pl in ipairs(Players:GetPlayers()) do
+		if pl ~= player and teamName(pl) == "Traps" then
+			local rt = rootOf(pl)
+			if rt and (rt.Position - pos).Magnitude <= r then return pl end
+		end
+	end
+end
+
+-- ================== ฝั่ง RATS: ขโมยชีสแพง ==================
+local function mutationList(model)
+	local list = {}
+	local m = model:FindFirstChild("Mutations")
+	if m then
+		for _, v in ipairs(m:GetChildren()) do
+			if v:IsA("BoolValue") and v.Value and v.Name ~= "Normal" then list[#list + 1] = v.Name end
+		end
+	end
+	return list
+end
+local function appraise(model)
+	local def = Baits and Baits[model.Name]
+	if not def then return nil end
+	local rank = StealTiers and StealTiers.GetRank(model.Name) or 0
+	local mult = MutationLook and MutationLook.GetValue(mutationList(model)) or 1
+	return {
+		rank = rank, name = def.DisplayName or model.Name,
+		rarity = def.Rarity and def.Rarity.DisplayName or "?",
+		value = (def.Income or def.PerSecond or 0) * mult * (1 + (model:GetAttribute("IncomeBonus") or 0)),
+	}
+end
+local function protected(uid)
+	local pl = Players:GetPlayerByUserId(uid)
+	return pl and (pl:GetAttribute("ProtectedUntil") or 0) > workspace:GetServerTimeNow()
+end
+
+local targets, stealMsg, steals, lastScan = {}, "", 0, 0
+local function rescan()
+	targets = {}
+	local rt = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("Runtime")
+	local folder = rt and rt:FindFirstChild("Baits")
+	if not folder then stealMsg = "ไม่พบ World.Runtime.Baits" return end
+	local total = 0
+	for _, m in ipairs(folder:GetChildren()) do
+		if m:IsA("Model") then
+			total += 1
+			local uid = m:GetAttribute("UserId")
+			if uid ~= player.UserId and not (uid and protected(uid)) then
+				local a, p = appraise(m), m:FindFirstChild("StealPrompt", true)
+				if a and p and p:IsA("ProximityPrompt") and a.rank >= CFG.MinRank then
+					targets[#targets + 1] = { model = m, prompt = p, a = a }
+				end
+			end
+		end
+	end
+	table.sort(targets, function(x, y) return x.a.value > y.a.value end)
+	stealMsg = ("ชีส %d ผ่านเกณฑ์ %d"):format(total, #targets)
+end
+
+local fire = fireproximityprompt
+local function stealNow(p)
+	if p.HoldDuration ~= 0 then p.HoldDuration = 0 end
+	if fire then fire(p)
+	else
+		VIM:SendKeyEvent(true, p.KeyboardKeyCode, false, game)
+		task.wait(0.03)
+		VIM:SendKeyEvent(false, p.KeyboardKeyCode, false, game)
+	end
+end
+
+local ratLine = ""
+local function ratTick()
+	local now = os.clock()
+	if now - lastScan > 0.5 then lastScan = now rescan() end
+	local root = rootOf(player)
+	if not root then ratLine = "รอตัวละคร" return end
+	local danger = CFG.Avoid and DANGER[CFG.DangerIdx] or 0
+	local fired, blocked = 0, nil
+	for _, t in ipairs(targets) do
+		local part = t.prompt.Parent
+		if part and part:IsA("BasePart") and t.model.Parent then
+			local d = (part.Position - root.Position).Magnitude
+			if d <= t.prompt.MaxActivationDistance + 1 and CFG.Enabled and CFG.Steal then
+				local trap = danger > 0 and (trapNear(root.Position, danger) or trapNear(part.Position, danger))
+				if trap then
+					blocked = trap.Name
+				else
+					stealNow(t.prompt)
+					steals += 1
+					fired += 1
+					if CFG.TopOnly then break end
+				end
+			end
+		end
+	end
+	local top = targets[1]
+	ratLine = ("[RAT] %s\n%s\nขโมยแล้ว %d%s%s"):format(
+		stealMsg,
+		top and ("แพงสุด %s [%s] %.0f/s"):format(top.a.name, top.a.rarity, top.a.value) or "ไม่มีชีสที่ผ่านเกณฑ์",
+		steals, fired > 0 and "  >>> กดรัว" or "",
+		blocked and ("\nหยุด: กับดัก " .. blocked .. " อยู่ใกล้") or "")
+end
+
+-- ================== ฝั่ง TRAPS: ตีให้แม่น ==================
+local radius = CFG.SnapRadius
+local hits, misses, maxHit, learnShots, lastSnap = 0, 0, 0, 0, -99
+local pending = nil
+local prevD, bandSince = {}, {}
+local snapBtn
+
+local function findSnapBtn()
+	if snapBtn and snapBtn.Parent then return snapBtn end
+	local ok, b = pcall(function() return UIMod and UIMod.TrapActivateButton end)
+	if ok and b then snapBtn = b return b end
+	for _, d in ipairs(playerGui:GetDescendants()) do
+		if d.Name == "TrapActivateButton" then snapBtn = d return d end
+	end
+end
+local function snapReady()
+	local b = findSnapBtn()
+	if b then
+		local cd = b:FindFirstChild("Cooldown")
+		return b.Active and not (cd and cd.Visible)
+	end
+	return os.clock() - lastSnap > CFG.Cooldown
+end
+local function doSnap()
+	lastSnap = os.clock()
+	VIM:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+	VIM:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+end
+
+resetBtn.Activated:Connect(function()
+	radius, hits, misses, maxHit, learnShots = CFG.SnapRadius, 0, 0, 0, 0
+end)
+
+local function evalPending()
+	if not pending or os.clock() - pending.t < 0.9 then return end
+	for _, c in ipairs(pending.list) do
+		local down = isDown(c.ch)
+		if down and not c.was then
+			hits += 1
+			maxHit = math.max(maxHit, c.d)
+			radius = math.max(radius, c.d * 1.04)
+		elseif not c.was and c.d <= radius * CFG.Safe then
+			misses += 1
+			radius = math.max(maxHit, radius * 0.97, 4)
+		end
+	end
+	radius = math.clamp(radius, 4, 40)
+	pending = nil
+end
+
+local trapLine = ""
+local function trapTick()
+	evalPending()
+	local me = rootOf(player)
+	if not me then trapLine = "รอตัวละคร" return end
+
+	local lead = math.clamp(player:GetNetworkPing() * 1.5 + CFG.ExtraLead, 0.03, 0.45)
+	local mp = me.Position + me.AssemblyLinearVelocity * lead
+	local now = os.clock()
+
+	local list, inCount, best = {}, 0, nil
+	for _, pl in ipairs(Players:GetPlayers()) do
+		if pl ~= player and teamName(pl) == "Rats" then
+			local ch, r = pl.Character, rootOf(pl)
+			if r and not isDown(ch) and not inHole(pl, 1.5) then
+				local d = ((r.Position + r.AssemblyLinearVelocity * lead) - mp).Magnitude
+				local c = { pl = pl, ch = ch, d = d, root = r, prev = prevD[pl], was = false }
+				prevD[pl] = d
+				list[#list + 1] = c
+				if d <= radius * CFG.Safe then inCount += 1 end
+				if not best or d < best.d then best = c end
+			end
+		end
+	end
+
+	local ready = snapReady()
+	local fireNow, why = false, ""
+	if ready and best and CFG.Enabled and CFG.Snap then
+		if inCount >= 2 then
+			fireNow, why = true, "หลายตัวในระยะ"
+		elseif inCount == 1 then
+			local closing = best.prev and best.d < best.prev - 0.05
+			if best.d <= radius * 0.55 then fireNow, why = true, "ใกล้พอ"
+			elseif not closing then fireNow, why = true, "จุดใกล้สุดผ่านแล้ว" end
+		elseif CFG.Learn and learnShots < CFG.LearnShots then
+			-- ทดลองตีเหนือรัศมีเล็กน้อยเพื่อเรียนรู้ขอบเขตจริง (เฉพาะช่วงแรก)
+			for _, c in ipairs(list) do
+				if c.d > radius * CFG.Safe and c.d <= radius * 1.5 then
+					bandSince[c.pl] = bandSince[c.pl] or now
+					if now - bandSince[c.pl] > 0.4 then fireNow, why = true, "ทดลองเรียนรู้" learnShots += 1 break end
+				else
+					bandSince[c.pl] = nil
+				end
+			end
+		end
+	end
+
+	if fireNow then
+		for _, c in ipairs(list) do c.was = isDown(c.ch) end
+		doSnap()
+		pending = { t = now, list = (function()
+			local keep = {}
+			for _, c in ipairs(list) do if c.d <= radius * 1.8 then keep[#keep + 1] = c end end
+			return keep
+		end)() }
+	end
+
+	-- เดินล่า (ถ้าเปิด Walk) ไปหาหนูที่ใกล้สุดนอกโพรง
+	if CFG.Walk and CFG.Enabled and best and best.d > radius * 0.5 then
+		local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+		if hum then hum:MoveTo(best.root.Position + best.root.AssemblyLinearVelocity * lead) end
+	end
+
+	trapLine = ("[TRAP] รัศมีที่เรียนรู้ %.1f (ตั้งต้น %d)\nหนูนอกโพรง %d  ในระยะ %d  ใกล้สุด %s\nปุ่ม %s  ตีโดน %d  พลาด %d  ปิง %.0fms%s"):format(
+		radius, CFG.SnapRadius, #list, inCount, best and ("%.1f"):format(best.d) or "-",
+		ready and "พร้อม" or "คูลดาวน์", hits, misses, player:GetNetworkPing() * 1000,
+		fireNow and ("\n>>> ตี: " .. why) or "")
+end
+
+-- ---------- ลูปหลัก ----------
+task.spawn(function()
+	while sg.Parent do
+		task.wait(CFG.Interval)
+		pcall(function()
+			if teamName(player) == "Rats" then
+				if not (Baits and StealTiers and MutationLook) then
+					ratLine = "โหลดโมดูลเกมไม่ครบ (Baits/StealTiers/MutationLook)"
+					return
+				end
+				ratTick()
+			end
+		end)
+	end
+end)
+
+RunService.Heartbeat:Connect(function()
+	local t = teamName(player)
+	if t == "Traps" then
+		local ok, err = pcall(trapTick)
+		if not ok then trapLine = "error: " .. tostring(err) end
+	end
+	local role = t or "ยังไม่ได้เลือกทีม"
+	status.Text = (t == "Rats" and ratLine) or (t == "Traps" and trapLine)
+		or ("ทีม: " .. role .. "\n(สคริปต์ทำงานเมื่ออยู่ทีม Rats หรือ Traps)")
+end)
